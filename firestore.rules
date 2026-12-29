@@ -1,0 +1,389 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function signedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+    function me() { return request.auth.uid; }
+    function isAdmin() {
+      return signedIn() && exists(/databases/$(database)/documents/admins/$(me()));
+    }
+    function active() {
+      return signedIn() && (!exists(/databases/$(database)/documents/accountStatus/$(me()))
+        || get(/databases/$(database)/documents/accountStatus/$(me())).data.disabled != true);
+    }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function ridePath(rideId) { return /databases/$(database)/documents/rides/$(rideId); }
+    function ride(rideId) { return get(ridePath(rideId)).data; }
+    function isRideHost(rideId) { return signedIn() && ride(rideId).hostUid == me(); }
+    function inRide(rideId) { return signedIn() && (me() in ride(rideId).riders || ride(rideId).hostUid == me()); }
+    function status(data) { return data.get('status', 'open'); }
+    function now(field) { return request.resource.data[field] == request.time; }
+    function text(value, min, max) { return value is string && value.size() >= min && value.size() <= max; }
+    function publicName() { return get(/databases/$(database)/documents/publicProfiles/$(me())).data.name; }
+
+    // ---------- accounts ----------
+    // Admins are provisioned in the Firebase console only. Nobody can write here.
+    match /admins/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    match /accountStatus/{uid} {
+      allow get: if request.auth != null && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow write: if isAdmin() && uid != me()
+        && request.resource.data.keys().hasOnly(['disabled', 'reason', 'updatedAt'])
+        && request.resource.data.disabled is bool;
+    }
+
+    // Private profile (email, phone, emergency contacts): owner and admins only.
+    match /users/{uid} {
+      allow get: if request.auth != null && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if active() && uid == me()
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'email', 'phone', 'upiId', 'sharePhone', 'role', 'emailVerified', 'createdAt', 'updatedAt'])
+        && request.resource.data.uid == me()
+        && request.resource.data.role in ['student', 'general']
+        && text(request.resource.data.name, 1, 80);
+      allow update: if active() && uid == me()
+        && changed().hasOnly(['name', 'phone', 'upiId', 'sharePhone', 'role', 'emergencyContacts', 'emailVerified', 'updatedAt'])
+        && request.resource.data.get('role', 'general') in ['student', 'general']
+        && text(request.resource.data.name, 1, 80)
+        && request.resource.data.get('emergencyContacts', []).size() <= 5;
+    }
+
+    // Public profile: what other riders may see. No contact details.
+    match /publicProfiles/{uid} {
+      allow get: if signedIn();
+      allow create: if (active() && uid == me()
+          && request.resource.data.keys().hasOnly(['uid', 'name', 'userType', 'photo', 'verificationStatus', 'updatedAt'])
+          && request.resource.data.uid == me()
+          && request.resource.data.verificationStatus == 'not_submitted'
+          && text(request.resource.data.name, 1, 80)
+          && text(request.resource.data.photo, 0, 60000))
+        || isAdmin();
+      allow update: if (active() && uid == me()
+          && changed().hasOnly(['name', 'userType', 'photo', 'verificationStatus', 'updatedAt'])
+          && text(request.resource.data.name, 1, 80)
+          && request.resource.data.userType in ['student', 'general']
+          && text(request.resource.data.photo, 0, 60000)
+          && (request.resource.data.photo == '' || request.resource.data.photo.matches('data:image/jpeg;base64,.*'))
+          // Owners may only move to "pending", and only alongside a real request.
+          && (!changed().hasAny(['verificationStatus'])
+              || (request.resource.data.verificationStatus == 'pending'
+                  && getAfter(/databases/$(database)/documents/verifications/$(uid)).data.status == 'pending')))
+        || (isAdmin() && changed().hasOnly(['verificationStatus', 'updatedAt']));
+    }
+
+    match /verifications/{uid} {
+      allow get: if request.auth != null && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if active() && uid == me()
+        && (resource == null || resource.data.status == 'rejected')
+        && request.resource.data.keys().hasOnly(['uid', 'type', 'institution', 'institutionEmail', 'status', 'submittedAt'])
+        && request.resource.data.uid == me()
+        && request.resource.data.status == 'pending'
+        && request.resource.data.type in ['college', 'workplace']
+        && text(request.resource.data.institution, 1, 120)
+        && text(request.resource.data.institutionEmail, 3, 120);
+      allow update: if isAdmin() && uid != me()
+        && changed().hasOnly(['status', 'note', 'reviewedBy', 'reviewedAt'])
+        && request.resource.data.status in ['verified', 'rejected'];
+    }
+
+    // ---------- rides ----------
+    function detailFields() {
+      return ['pickupHub', 'pickupAddress', 'pickupCoords', 'dropHub', 'dropAddress', 'dropCoords',
+        'rideDate', 'departureTime', 'departureAt', 'departureWindow', 'mode', 'bookingApp', 'maxSeats',
+        'quotedFare', 'vehicle', 'notes', 'womenOnly', 'recurringDays', 'distanceKm', 'durationMin'];
+    }
+    function coords(c) {
+      return c.lat is number && c.lng is number && c.lat >= -90 && c.lat <= 90 && c.lng >= -180 && c.lng <= 180;
+    }
+    function validDetails(d) {
+      return text(d.pickupHub, 1, 120) && text(d.dropHub, 1, 120)
+        && text(d.pickupAddress, 1, 300) && text(d.dropAddress, 1, 300)
+        && coords(d.pickupCoords) && coords(d.dropCoords)
+        && d.departureAt is timestamp
+        && d.mode in ['auto', 'cab', 'bus']
+        && d.maxSeats is int && d.maxSeats >= 2 && d.maxSeats <= 8
+        && d.quotedFare is number && d.quotedFare > 0 && d.quotedFare <= 100000
+        && d.womenOnly is bool
+        && text(d.vehicle, 0, 120) && text(d.notes, 0, 500);
+    }
+    function requestAfter(rideId, uid) {
+      return getAfter(/databases/$(database)/documents/rides/$(rideId)/requests/$(uid)).data.status;
+    }
+    // Exactly one uid added to / removed from a list, everything else untouched.
+    function addedOne(before, after) {
+      return after.size() == before.size() + 1 && after.hasAll(before) && after.removeAll(before).size() == 1;
+    }
+    function removedOne(before, after) {
+      return before.size() == after.size() + 1 && before.hasAll(after) && before.removeAll(after).size() == 1;
+    }
+
+    match /rides/{rideId} {
+      allow read: if signedIn();
+      allow delete: if false; // cancel instead, so history survives
+
+      allow create: if active()
+        && request.resource.data.keys().hasOnly(detailFields().concat(['hostUid', 'hostName', 'hostIdVerified', 'riders', 'pendingRequests', 'status', 'createdAt']))
+        && request.resource.data.hostUid == me()
+        && request.resource.data.hostName == publicName()
+        && request.resource.data.hostIdVerified == false
+        && request.resource.data.riders == [me()]
+        && request.resource.data.pendingRequests == []
+        && request.resource.data.status == 'open'
+        && request.resource.data.departureAt > request.time - duration.value(1, 'h')
+        && now('createdAt')
+        && validDetails(request.resource.data);
+
+      // Host edits trip details while the ride is open.
+      allow update: if active() && resource.data.hostUid == me()
+        && status(resource.data) == 'open'
+        && changed().hasOnly(detailFields().concat(['updatedAt']))
+        && validDetails(request.resource.data)
+        && request.resource.data.maxSeats >= resource.data.riders.size();
+
+      // Host lifecycle: open -> started -> completed, or cancelled.
+      allow update: if active() && resource.data.hostUid == me()
+        && changed().hasOnly(['status', 'startedAt', 'completedAt', 'cancelledAt', 'updatedAt'])
+        && ((status(resource.data) == 'open' && request.resource.data.status in ['started', 'cancelled'])
+          || (status(resource.data) == 'started' && request.resource.data.status in ['completed', 'cancelled']));
+
+      allow update: if active() && resource.data.hostUid == me()
+        && status(resource.data) != 'cancelled'
+        && changed().hasOnly(['finalFare', 'updatedAt'])
+        && request.resource.data.finalFare is number
+        && request.resource.data.finalFare > 0 && request.resource.data.finalFare <= 100000;
+
+      allow update: if isAdmin()
+        && status(resource.data) in ['open', 'started']
+        && changed().hasOnly(['status', 'cancelReason', 'cancelledAt', 'updatedAt'])
+        && request.resource.data.status == 'cancelled';
+
+      // ----- Booking state machine (mirrors src/utils/booking.js) -----
+      // Passenger requests a seat.
+      allow update: if active() && resource.data.hostUid != me()
+        && status(resource.data) == 'open'
+        && changed().hasOnly(['pendingRequests', 'updatedAt'])
+        && addedOne(resource.data.pendingRequests, request.resource.data.pendingRequests)
+        && request.resource.data.pendingRequests.removeAll(resource.data.pendingRequests)[0] == me()
+        && !(me() in resource.data.riders)
+        && resource.data.riders.size() < resource.data.maxSeats
+        && requestAfter(rideId, me()) == 'pending';
+
+      // Host accepts: seat capacity is enforced here, whatever the client does.
+      allow update: if active() && resource.data.hostUid == me()
+        && status(resource.data) == 'open'
+        && changed().hasOnly(['riders', 'pendingRequests', 'updatedAt'])
+        && addedOne(resource.data.riders, request.resource.data.riders)
+        && removedOne(resource.data.pendingRequests, request.resource.data.pendingRequests)
+        && request.resource.data.riders.removeAll(resource.data.riders)
+            == resource.data.pendingRequests.removeAll(request.resource.data.pendingRequests)
+        && request.resource.data.riders.size() <= resource.data.maxSeats
+        && requestAfter(rideId, request.resource.data.riders.removeAll(resource.data.riders)[0]) == 'accepted';
+
+      // Host declines.
+      allow update: if active() && resource.data.hostUid == me()
+        && status(resource.data) == 'open'
+        && changed().hasOnly(['pendingRequests', 'updatedAt'])
+        && removedOne(resource.data.pendingRequests, request.resource.data.pendingRequests)
+        && requestAfter(rideId, resource.data.pendingRequests.removeAll(request.resource.data.pendingRequests)[0]) == 'rejected';
+
+      // Passenger withdraws a request.
+      allow update: if active()
+        && status(resource.data) == 'open'
+        && changed().hasOnly(['pendingRequests', 'updatedAt'])
+        && removedOne(resource.data.pendingRequests, request.resource.data.pendingRequests)
+        && resource.data.pendingRequests.removeAll(request.resource.data.pendingRequests)[0] == me()
+        && requestAfter(rideId, me()) == 'cancelled';
+
+      // Passenger gives up a confirmed seat.
+      allow update: if active() && resource.data.hostUid != me()
+        && status(resource.data) == 'open'
+        && changed().hasOnly(['riders', 'updatedAt'])
+        && removedOne(resource.data.riders, request.resource.data.riders)
+        && resource.data.riders.removeAll(request.resource.data.riders)[0] == me()
+        && requestAfter(rideId, me()) == 'cancelled';
+
+      // Host removes a passenger.
+      allow update: if active() && resource.data.hostUid == me()
+        && status(resource.data) == 'open'
+        && changed().hasOnly(['riders', 'updatedAt'])
+        && removedOne(resource.data.riders, request.resource.data.riders)
+        && me() in request.resource.data.riders
+        && requestAfter(rideId, resource.data.riders.removeAll(request.resource.data.riders)[0]) == 'removed';
+
+      match /requests/{uid} {
+        allow read: if signedIn() && (uid == me() || isRideHost(rideId) || isAdmin());
+
+        allow create, update: if active()
+          && request.resource.data.keys().hasOnly(['uid', 'rideId', 'name', 'status', 'createdAt', 'updatedAt'])
+          && request.resource.data.uid == uid
+          && request.resource.data.rideId == rideId
+          && text(request.resource.data.name, 1, 80)
+          && consistent(request.resource.data.status)
+          && (byPassenger() || byHost());
+
+        // The request record must always agree with the ride's arrays.
+        function consistent(to) {
+          let after = getAfter(ridePath(rideId)).data;
+          return (to == 'accepted') == (uid in after.riders)
+            && (to == 'pending') == (uid in after.pendingRequests);
+        }
+        function listed() {
+          let before = ride(rideId);
+          return uid in before.riders || uid in before.pendingRequests;
+        }
+        function byPassenger() {
+          let to = request.resource.data.status;
+          return uid == me() && ride(rideId).hostUid != me() && (
+            (to == 'pending' && (resource == null || resource.data.status == 'cancelled'))
+            || (to == 'cancelled' && (resource == null ? listed() : resource.data.status in ['pending', 'accepted'])));
+        }
+        function byHost() {
+          let to = request.resource.data.status;
+          return isRideHost(rideId) && uid != me() && (
+            resource == null
+              ? (listed() && to in ['accepted', 'rejected', 'removed'])   // rides created by the old app
+              : ((resource.data.status == 'pending' && to in ['accepted', 'rejected'])
+                 || (resource.data.status == 'accepted' && to == 'removed')));
+        }
+      }
+
+      match /messages/{messageId} {
+        allow read: if inRide(rideId);
+        allow create: if active() && inRide(rideId)
+          && request.resource.data.keys().hasOnly(['senderId', 'senderName', 'text', 'createdAt'])
+          && request.resource.data.senderId == me()
+          && request.resource.data.senderName == publicName()
+          && text(request.resource.data.text, 1, 1000)
+          && now('createdAt');
+      }
+
+      // Contact details shared among confirmed participants only.
+      match /contacts/{uid} {
+        allow read: if inRide(rideId);
+        allow create, update: if active() && uid == me() && inRide(rideId)
+          && request.resource.data.keys().hasOnly(['uid', 'name', 'phone', 'upiId', 'updatedAt'])
+          && request.resource.data.uid == me()
+          && text(request.resource.data.name, 1, 80)
+          && text(request.resource.data.phone, 0, 20)
+          && text(request.resource.data.upiId, 0, 80);
+      }
+
+      match /location/{docId} {
+        allow read: if inRide(rideId) && status(ride(rideId)) == 'started';
+        allow create, update: if active() && docId == 'current' && isRideHost(rideId)
+          && status(ride(rideId)) == 'started'
+          && request.resource.data.keys().hasOnly(['uid', 'lat', 'lng', 'accuracy', 'updatedAt'])
+          && request.resource.data.uid == me()
+          && coords(request.resource.data)
+          && now('updatedAt')
+          && (resource == null || request.time > resource.data.updatedAt + duration.value(10, 's'));
+        allow delete: if isRideHost(rideId);
+      }
+
+      match /payments/{payerUid} {
+        allow read: if signedIn() && (payerUid == me() || isRideHost(rideId) || isAdmin());
+        // A rider can only ever claim "submitted". "gateway_verified" is written by the server alone.
+        allow create, update: if active() && payerUid == me() && inRide(rideId)
+          && ride(rideId).hostUid != me()
+          && (resource == null || resource.data.status in ['submitted', 'disputed'])
+          && request.resource.data.keys().hasOnly(['rideId', 'payerUid', 'payerName', 'hostUid', 'amount', 'method', 'reference', 'status', 'updatedAt'])
+          && request.resource.data.rideId == rideId
+          && request.resource.data.payerUid == me()
+          && request.resource.data.hostUid == ride(rideId).hostUid
+          && request.resource.data.amount is number && request.resource.data.amount > 0
+          && request.resource.data.method == 'upi'
+          && request.resource.data.status == 'submitted'
+          && text(request.resource.data.reference, 3, 60)
+          && text(request.resource.data.payerName, 1, 80);
+        allow update: if active() && resource.data.hostUid == me()
+          && resource.data.status == 'submitted'
+          && changed().hasOnly(['status', 'updatedAt'])
+          && request.resource.data.status in ['confirmed', 'disputed'];
+      }
+    }
+
+    // Collection-group queries (booking history, payment history, admin counts).
+    match /{path=**}/requests/{uid} {
+      allow read: if signedIn() && (resource.data.uid == me() || isAdmin());
+    }
+    match /{path=**}/payments/{payerUid} {
+      allow read: if signedIn() && (resource.data.payerUid == me() || resource.data.hostUid == me() || isAdmin());
+    }
+
+    // ---------- notifications ----------
+    match /notifications/{id} {
+      function related(rideId, uid) {
+        let r = ride(rideId);
+        return r.hostUid == uid || uid in r.riders || uid in r.pendingRequests
+          || exists(/databases/$(database)/documents/rides/$(rideId)/requests/$(uid));
+      }
+      function allowedPair(d) {
+        let r = ride(d.rideId);
+        return r.hostUid == me() || r.hostUid == d.userId || (me() in r.riders && d.userId in r.riders);
+      }
+      allow read, delete: if signedIn() && resource.data.userId == me();
+      allow update: if signedIn() && resource.data.userId == me() && changed().hasOnly(['read']);
+      allow create: if active()
+        && request.resource.data.keys().hasOnly(['userId', 'type', 'rideId', 'actorId', 'title', 'body', 'read', 'createdAt'])
+        && request.resource.data.actorId == me()
+        && request.resource.data.userId != me()
+        && request.resource.data.read == false
+        && request.resource.data.type in ['booking_request', 'booking_accepted', 'booking_rejected', 'booking_cancelled', 'ride_started', 'ride_completed', 'ride_cancelled', 'sos']
+        && text(request.resource.data.title, 1, 120)
+        && text(request.resource.data.body, 0, 300)
+        && now('createdAt')
+        && related(request.resource.data.rideId, me())
+        && related(request.resource.data.rideId, request.resource.data.userId)
+        && allowedPair(request.resource.data);
+    }
+
+    // ---------- reviews, reports, audit ----------
+    match /reviews/{id} {
+      allow read: if signedIn();
+      allow create: if active()
+        && request.resource.data.keys().hasOnly(['rideId', 'reviewerId', 'reviewerName', 'revieweeId', 'rating', 'text', 'createdAt'])
+        && id == request.resource.data.rideId + '_' + me() + '_' + request.resource.data.revieweeId
+        && request.resource.data.reviewerId == me()
+        && request.resource.data.revieweeId != me()
+        && request.resource.data.reviewerName == publicName()
+        && request.resource.data.rating is int
+        && request.resource.data.rating >= 1 && request.resource.data.rating <= 5
+        && text(request.resource.data.text, 0, 600)
+        && now('createdAt')
+        && status(ride(request.resource.data.rideId)) == 'completed'
+        && me() in ride(request.resource.data.rideId).riders
+        && request.resource.data.revieweeId in ride(request.resource.data.rideId).riders;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    match /reports/{id} {
+      allow read: if signedIn() && (resource.data.reporterId == me() || isAdmin());
+      allow create: if active()
+        && request.resource.data.keys().hasOnly(['reporterId', 'targetType', 'targetId', 'rideId', 'reason', 'details', 'status', 'createdAt'])
+        && request.resource.data.reporterId == me()
+        && request.resource.data.targetType in ['user', 'ride', 'review']
+        && request.resource.data.status == 'open'
+        && text(request.resource.data.reason, 1, 60)
+        && text(request.resource.data.details, 1, 1000)
+        && now('createdAt');
+      allow update: if isAdmin()
+        && changed().hasOnly(['status', 'adminNote', 'updatedAt'])
+        && request.resource.data.status in ['open', 'reviewing', 'resolved', 'dismissed'];
+    }
+
+    match /adminLogs/{id} {
+      allow read: if isAdmin();
+      allow create: if isAdmin() && request.resource.data.adminId == me() && now('createdAt');
+      allow update, delete: if false;
+    }
+  }
+}
