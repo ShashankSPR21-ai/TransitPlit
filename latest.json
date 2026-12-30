@@ -1,10 +1,10 @@
 {
-  "versionCode": 2,
-  "versionName": "1.1.0",
-  "apkUrl": "https://github.com/ShashankSPR21-ai/TransitPlit/releases/download/v1.1.0/TransitSplit.apk",
+  "versionCode": 3,
+  "versionName": "1.1.1",
+  "apkUrl": "https://github.com/ShashankSPR21-ai/TransitPlit/releases/download/v1.1.1/TransitSplit.apk",
   "releaseNotes": [
-    "Improved ride sharing experience",
+    "Improved Android status bar spacing",
+    "Improved application layout",
     "Performance and stability improvements"
   ]
 }
-
